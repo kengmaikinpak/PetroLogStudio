@@ -1,80 +1,77 @@
 # PetroLogStudio
 
-A C# desktop application for reading, conditioning, and plotting petrophysical well log data (LAS files) into industry-standard 3-track composite log plots.
+A C# and .NET desktop application for streaming, conditioning, and visualizing petrophysical well log data (CWLS LAS 2.0 / 3.0) as industry-standard 3-track composite log plots.
 
-## System Design Overview
+## Key Features & Architecture
 
-I designed the application by separating it into two main projects to keep the code clean and easy to maintain:
+The solution is structured into a core processing engine and a WPF desktop client to separate parsing, data sanitization, and plotting logic from the presentation layer:
 
-1. PetroLogStudio (Core Engine)
+### 1. Core Engine (`src/PetroLogStudio`)
+- **Streaming LAS Parser (`LasParser.cs`)**: Custom zero-dependency parser built with `StreamReader` and `ReadOnlySpan<char>` for low-allocation line processing. Supports LAS 2.0 and 3.0 headers, whitespace and comma delimiters (`DLM . Comma`), binary/control character filtering, incomplete trailing row recovery, and secondary data section detection (stopping after the primary logging run to prevent column misalignment).
+- **Data Conditioning Pipeline (`Conditioning/DataConditioner.cs`)**: Normalizes curve mnemonics, sorts scrambled depth indices, and sanitizes sensor artifacts before rendering.
+- **Composite Log Plotter (`Plotting/LogPlotter.cs`)**: Generates 1200x1600 PNG 3-track composite well logs using `ScottPlot.Multiplot`.
+- **Fault-Isolated Batch Processor (`BatchProcessor.cs`)**: Iterates over all `*.las` files in a target directory with per-file exception isolation, real-time `IProgress` reporting, and Markdown summary generation (`batch_report.md`).
 
-- Custom LAS Parser: Built from scratch without third-party parsing libraries. It uses streaming line reading and ReadOnlySpan<char> to save memory. It supports both LAS 2.0 and LAS 3.0, handles whitespace or comma delimiters (DLM . Comma), and includes logic to detect and remove duplicated sections to prevent column misalignment.
-- Data Conditioner: Checks and cleans data quality before plotting.
-- Log Plotter: Generates industry-standard 3-track composite plots using ScottPlot.
-- Batch Processor: Processes all files in a folder with fault isolation (if any file is corrupted, the application will not crash; it logs the issue to the report instead).
+### 2. WPF Desktop Application (`src/PetroLogStudio.UI`)
+- **Asynchronous Batch Execution**: Select any directory containing `.las` files and run the full parse, condition, and plot pipeline in the background (`Task.Run`) with a live progress bar.
+- **Well Overview Card**: Displays well name, depth interval and step, sample row count, discovered curve mnemonics, and parse/conditioning status for the selected well.
+- **Interactive Composite Plot Viewer**: Supports zoom slider/buttons, `Ctrl + Scroll` zooming, Fit Width, Fit Window, and 100% native resolution modes.
+- **Diagnostic Report Tab**: Inspects per-well parser errors, parser notices, and step-by-step conditioning logs.
 
-2. PetroLogStudio.UI (WPF Desktop App)
+## Data Conditioning & Validation Pipeline
 
-- User interface for choosing a well data folder, with a real-time progress bar.
-- Includes a Well Overview summary card and a Diagnostic Report tab.
+Real-world well log files frequently contain inconsistent mnemonics, unsorted depths, and tool artifacts. `DataConditioner` applies the following ordered stages:
 
-## Data Conditioning Decisions
+1. **Curve Aliasing & Heuristic Resolution**: Maps vendor-specific mnemonics to standard keys (`DEPT`, `GR`, `RES`, `RHOB`, `NPHI`) using a curated alias dictionary, with a fallback heuristic that inspects curve mnemonics, units, and descriptions.
+2. **Depth Normalization**: Detects non-monotonic or descending depth arrays and re-indexes all curves in ascending (shallow-to-deep) order.
+3. **Null Value Handling**: Replaces LAS header null sentinels (such as `-999.25` or `-9999`) with `null` during parsing so missing intervals do not distort curve scales.
+4. **Physical Bounds & Artifact Sanitization**:
+   - **Resistivity (`RES`)**: Nullifies values below `0.2` ohm.m or `>= 40,000` ohm.m for safe logarithmic plotting.
+   - **Bulk Density (`RHOB`)**: Enforces physical rock bounds (`1.0` to `2.95` g/cm3) to filter casing/steel readings and extreme tool noise.
+   - **Gamma Ray (`GR`)**: Removes non-positive values (`<= 0`).
+   - **Neutron Porosity (`NPHI`)**: Automatically detects decimal vs. percentage scale (via the 75th percentile) and filters values outside `-0.15` to `1.00` (or `-15` to `100` in percent).
+   - **Flatline & Spike Filtering**: Removes frozen sensor runs (`>= 50` consecutive identical values on `RHOB` and `RES`), casing boundary edge spikes on `RHOB` adjacent to large null gaps, and isolated noise clusters (`< 3` continuous samples surrounded by nulls on `RES`, `RHOB`, and `NPHI`).
 
-From inspecting all 50 well files, I found various data issues. Here are the rules and decisions I implemented to clean the data:
+## Visualization Standards (3-Track Composite Log Plot)
 
-1. Curve Aliasing
-   Different wells use different column names. I created a dictionary covering standard curve names (DEPT, GR, RES, RHOB, NPHI) with a fallback search (heuristic) using tool descriptions.
+Each well plot is rendered as a 3-column `ScottPlot.Multiplot` with a shared inverted depth Y-axis (shallow at top, deep at bottom):
 
-2. Depth Normalization
-   Some files have unsorted or alternating depth values. The program checks and sorts depth values from shallow to deep.
+- **Track 1 (Gamma Ray)**: Linear scale from `0` to `150` GAPI for lithology identification.
+- **Track 2 (Resistivity)**: Logarithmic (`Log10`) scale from `0.2` to `2000` ohm.m with custom tick marks (`0.2`, `1`, `10`, `100`, `1k`, `2k`).
+- **Track 3 (Density / Porosity)**: Dual-axis overlay pairing `RHOB` (red, `1.95` to `2.95` g/cm3 on the bottom axis) with `NPHI` (royal blue, inverted `0.45` to `-0.15` on the top axis) to highlight gas crossover zones. If a well declares `NPHI` in percentage units, values are automatically normalized to decimal scale, and casing intervals are synchronized with `RHOB` when both curves are present.
 
-3. Null Value Handling
-   Converts dummy null values (such as -999.25 or -9999) into null to prevent curves from dropping to zero or going off-scale.
+## Tech Stack & Prerequisites
 
-4. Physical Data Sanitization
-
-- Resistivity (RES): Removes values below 0.2 ohm.m or sensor flatlines to ensure safe plotting on a logarithmic scale.
-- Bulk Density (RHOB): Natural rocks have densities between 1.0 and 2.95 g/cm³. Values outside this range—often caused by casing shoe artifacts or tool noise—are removed.
-- Neutron Porosity (NPHI): Removes extreme negative values and tool error codes (such as -4223.1389) to keep values within a realistic geological range (-0.15 to 1.0).
-- Isolated Spikes and Flatlines: Removes single-point spikes surrounded by null values so the logs remain clear and easy to interpret geologically.
-
-## 3-Track Plot Display Standards
-
-- Track 1 (Lithology): Gamma Ray curve (linear scale 0 - 150 GAPI) to separate sandstone and shale layers.
-- Track 2 (Resistivity): Formation resistivity curve (logarithmic scale 0.2 - 2000 ohm.m) to identify hydrocarbon zones.
-- Track 3 (Porosity / Fluid): Bulk Density (RHOB, red curve, 1.95 - 2.95 g/cm³) paired with Neutron Porosity (NPHI, blue curve, inverted scale 0.45 to -0.15) to identify gas crossover zones. If a well is missing one of these curves, the available curve is still plotted normally.
+- **Language & Runtime**: C#, .NET 10.0 (`net10.0` for `PetroLogStudio`; `net10.0-windows` with WPF enabled for `PetroLogStudio.UI`)
+- **Visualization**: ScottPlot `5.1.59`
+- **Prerequisites**:
+  - [.NET 10.0 SDK](https://dotnet.microsoft.com/download)
+  - Windows OS (required to build and run the WPF desktop UI)
 
 ## Quick Start Guide
 
-System Requirements: .NET 10.0 SDK installed on your computer.
+### Run the WPF Desktop Application
 
-Running the Desktop App (UI):
+From the repository root:
 
-1. Open a terminal in the project directory and run:
+```bash
+dotnet run --project src/PetroLogStudio.UI
+```
 
-   ```
-   dotnet run --project src/PetroLogStudio.UI
-   ```
+1. Click **Select LAS Folder** and choose a directory containing `.las` files.
+2. Monitor batch progress in the bottom-left status bar. Generated PNGs are saved under `output/plots/` in the application's runtime directory.
+3. Select any well from the list to inspect its **Well Overview**, preview the **Composite Plot**, or review the **Diagnostic Report** tab.
 
-2. Click the "Select LAS Folder" button to choose a folder with .las files (such as the TestData folder).
-3. The program will process all files and generate plot images in the output/plots/ folder.
-4. Click on any well name in the left panel to view its plot image or switch to the Diagnostic Report tab immediately.
+### Run the Core Engine CLI
 
-## Known Limitations
+To run the standalone console entry point (which parses a sample file from `TestData` and writes a plot to `output_plots/`):
 
-1. Some wells only contain mud log gas data or only Gamma Ray without resistivity or density tools in the string. For these wells, Track 2 or Track 3 will only display the curves that are available.
-2. While the system automatically detects and converts percentage units to decimals for Neutron Porosity, files with non-standard CWLS units may require additional unit conversion rules.
+```bash
+dotnet run --project src/PetroLogStudio
+```
 
-## How I Used AI
+## Validation & Robustness
 
-I used AI as a pair programming assistant in the following areas:
+`BatchProcessor` isolates exceptions per file so malformed headers, binary/control characters, missing curves, or truncated trailing data rows are logged as diagnostics rather than terminating a batch run.
 
-1. CWLS LAS 2.0 / 3.0 Specifications: Used AI to quickly summarize header sections and comma-delimited format details (DLM . Comma).
-2. Petrophysical Standards: Consulted AI on industry-standard ranges for casing shoe artifacts and Density-Neutron crossplot scales.
-3. Code Review & Debugging: Asked AI to check ScottPlot dual-axis compatibility and help investigate why certain files had column shifts. I fed raw data and logs to AI to analyze internal failure mechanisms, then used those insights to write code fixes myself (such as handling second ~P and ~A sections)
-4. Speeding Up Learning: Used AI to understand concepts quickly—such as inverted depth axes, logarithmic resistivity scales, Density-Neutron crossover scales, ScottPlot, LINQ, Task Async, WPF, file streaming, and memory-efficient parsing. AI condensed these topics into practical takeaways, saving me days of reading geophysical documentation from scratch and acting as a force multiplier to turn my ideas into C# code.
-
-Delivery Note on Plot Outputs:
-
-- Primary deliverables according to specification are placed in output_plots/ (50 composite well logs).
-- The core engine successfully verified and processed the entire test suite of 203 wells without unhandled exceptions. Full batch results and diagnostics are documented in batch_report.md.
+The engine was verified against a 203-well LAS dataset (`src/output_plot/batch_report.md`), completing all 203 files with 0 unhandled exceptions or fatal failures (`203/203` processed).
